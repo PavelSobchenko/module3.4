@@ -1,142 +1,247 @@
-/*
- * ESP32-S3: ШІМ -> RC-ланка -> АЦП -> Serial Plotter.
- *
- * GPIO18 -- 10 кОм --+-- GPIO1 (ADC1_CH0)
- *                   |
- *                 22 мкФ
- *                   |
- *                  GND
- *
- * Пила -> синус -> трикутник, по 3 періоди кожної форми.
- * Вивід напруги у вольтах, 115200 бод.
- */
-
-#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdbool.h>
 
+#include "driver/gpio.h"
 #include "driver/ledc.h"
-#include "esp_adc/adc_cali.h"
-#include "esp_adc/adc_cali_scheme.h"
-#include "esp_adc/adc_oneshot.h"
 #include "esp_err.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 
-#define PWM_GPIO             18
-#define PWM_FREQ_HZ          20000
-#define PWM_DUTY_STEPS       1024    // 10 біт
-#define ADC_CHANNEL          ADC_CHANNEL_0  // GPIO1 на ESP32-S3
-#define SAMPLE_PERIOD_MS     20
-#define SIGNAL_PERIOD_MS     4000    // Один період сигналу: 4 секунди
-#define PERIODS_PER_WAVE     3
-#define ADC_SAMPLES          16      // Усереднення для зменшення шуму
-#define SAMPLES_PER_PERIOD   (SIGNAL_PERIOD_MS / SAMPLE_PERIOD_MS)
+#include "esp_timer.h"
 
-enum { WAVE_SAW, WAVE_SINE, WAVE_TRIANGLE, WAVE_COUNT };
+#define PLAYER_INTERVAL_MS 50
+#define PLAYER_PAUSE_INTERVAL_MS 2000
 
-static adc_oneshot_unit_handle_t adc;
-static adc_cali_handle_t calibration;
+#define LED_PIN 8
+#define BLINK_PERIOD_MS 1000
 
-static void init_pwm(void)
+#define REST 0
+#define NOTE_C4 262
+#define NOTE_D4 294
+#define NOTE_E4 330
+#define NOTE_F4 349
+#define NOTE_G4 392
+#define NOTE_A4 440
+#define NOTE_B4 494
+#define NOTE_C5 523
+#define NOTE_D5 587
+#define NOTE_E5 659
+#define NOTE_G5 784
+
+typedef struct Note Note;
+typedef struct Melody Melody;
+
+struct Note {
+    uint16_t freq;
+    uint8_t div;
+};
+
+struct Melody
 {
-    ledc_timer_config_t timer = {
-        .speed_mode = LEDC_LOW_SPEED_MODE,
-        .timer_num = LEDC_TIMER_0,
-        .duty_resolution = LEDC_TIMER_10_BIT,
-        .freq_hz = PWM_FREQ_HZ,
-        .clk_cfg = LEDC_AUTO_CLK,
-    };
-    ESP_ERROR_CHECK(ledc_timer_config(&timer));
+    const Note *notes;
+    size_t len;
+    uint8_t bpm;
+};
 
-    ledc_channel_config_t channel = {
-        .gpio_num = PWM_GPIO,
-        .speed_mode = LEDC_LOW_SPEED_MODE,
-        .channel = LEDC_CHANNEL_0,
-        .timer_sel = LEDC_TIMER_0,
-        .duty = 0,
-        .hpoint = 0,
-    };
-    ESP_ERROR_CHECK(ledc_channel_config(&channel));
+typedef struct {
+    bool isPlaying;
+    const Melody *melody;
+    size_t currentNoteIndex;
+    uint8_t tickCount;
+    uint8_t noteTicks;
+    size_t songIndex;
+} Player;
+
+static const Note snd_startup[] = {
+    {NOTE_C5, 16}, {NOTE_E5, 16}, {NOTE_G5, 8},
+};
+static const Note baby_shark[] = {
+    {NOTE_C5, 16}, {NOTE_D5, 16}, {NOTE_E5, 16}, {REST, 8},
+    {NOTE_C5, 16}, {NOTE_D5, 16}, {NOTE_E5, 16}, {REST, 8},
+    {NOTE_C5, 16}, {NOTE_D5, 16}, {NOTE_E5, 16},
+};
+static const Note jingle_bells[] = {
+    {NOTE_E5, 4}, {NOTE_E5, 4}, {NOTE_E5, 2},
+    {NOTE_E5, 4}, {NOTE_E5, 4}, {NOTE_E5, 2},
+    {NOTE_E5, 4}, {NOTE_G5, 4}, {NOTE_C5, 4}, {NOTE_D5, 4},
+    {NOTE_E5, 1},
+};
+static const Note rock_you[] = {
+    {NOTE_C4, 8}, {NOTE_C4, 8}, {NOTE_D4, 8}, {REST, 8},
+    {NOTE_C4, 8}, {NOTE_C4, 8}, {NOTE_D4, 8}, {REST, 8},
+    {NOTE_C4, 8}, {NOTE_C4, 8}, {NOTE_D4, 8}, {REST, 8},
+    {NOTE_E4, 4}, {REST, 4},
+};
+static const Note twinkle[] = {
+    {NOTE_C4, 4}, {NOTE_C4, 4}, {NOTE_G4, 4}, {NOTE_G4, 4},
+    {NOTE_A4, 4}, {NOTE_A4, 4}, {NOTE_G4, 2},
+    {NOTE_F4, 4}, {NOTE_F4, 4}, {NOTE_E4, 4}, {NOTE_E4, 4},
+    {NOTE_D4, 4}, {NOTE_D4, 4}, {NOTE_C4, 2},
+};
+
+static const Melody startUpMelody = {
+    .len = sizeof(snd_startup) / sizeof(snd_startup[0]),
+    .notes = snd_startup,
+    .bpm = 150
+};
+static const Melody jingleBellsMelody = {
+    .len = sizeof(jingle_bells) / sizeof(jingle_bells[0]),
+    .notes = jingle_bells,
+    .bpm = 150
+};
+static const Melody twinkleMelody = {
+    .len = sizeof(twinkle) / sizeof(twinkle[0]),
+    .notes = twinkle,
+    .bpm = 100
+};
+static const Melody babySharkMelody = {
+    .len = sizeof(baby_shark) / sizeof(baby_shark[0]),
+    .notes = baby_shark,
+    .bpm = 100
+};
+static const Melody rockYouMelody = {
+    .len = sizeof(rock_you) / sizeof(rock_you[0]),
+    .notes = rock_you,
+    .bpm = 75
+};
+typedef enum { JINGLE, TWINKLE, SHARK, ROCKYOU, MELODY_COUNT } playlistId;
+
+const Melody *playlist[MELODY_COUNT] = {
+    [JINGLE] = &jingleBellsMelody,
+    [TWINKLE] = &twinkleMelody,
+    [SHARK] = &babySharkMelody,
+    [ROCKYOU] = &rockYouMelody,
+};
+static Player player = {
+    .melody = &startUpMelody,
+};
+
+static uint8_t getNoteDurationTicks(const Note *n, const Melody *m) {
+    if (n->div == 0) {
+        return 1;
+    }
+
+    uint32_t whole = 60000UL * 4 / m->bpm;
+    uint32_t dur = whole / n->div;
+    uint8_t ticks = (dur + (PLAYER_INTERVAL_MS / 2)) / PLAYER_INTERVAL_MS;
+    return ticks < 1 ? 1 : ticks;
 }
 
-static void init_adc(void)
-{
-    adc_oneshot_unit_init_cfg_t unit = {
-        .unit_id = ADC_UNIT_1,
-    };
-    ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit, &adc));
-
-    adc_oneshot_chan_cfg_t channel = {
-        .atten = ADC_ATTEN_DB_12,
-        .bitwidth = ADC_BITWIDTH_12,
-    };
-    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc, ADC_CHANNEL, &channel));
-
-    // На ESP32-S3 використовуємо калібрування Curve Fitting.
-    adc_cali_curve_fitting_config_t config = {
-        .unit_id = ADC_UNIT_1,
-        .chan = ADC_CHANNEL,
-        .atten = ADC_ATTEN_DB_12,
-        .bitwidth = ADC_BITWIDTH_12,
-    };
-    ESP_ERROR_CHECK(adc_cali_create_scheme_curve_fitting(&config, &calibration));
+static esp_timer_handle_t nextMelodyTimer;
+static esp_timer_handle_t blinkTimer;
+static bool isLedOn = false;
+static void blinkTimerHandler(void *arg) {
+    isLedOn = !isLedOn;
+    gpio_set_level(LED_PIN, isLedOn);
 }
 
-// phase змінюється від 0 до 1 за один період. Результат: від 0 до 1.
-static float wave_value(int waveform, float phase)
+static esp_timer_handle_t playerTimer;
+static void playNote(void) {
+    uint16_t freq = player.melody->notes[player.currentNoteIndex].freq;
+    player.noteTicks = getNoteDurationTicks(&player.melody->notes[player.currentNoteIndex], player.melody);
+    if (freq > 0) {
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 512);
+        ESP_ERROR_CHECK(ledc_set_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_0, player.melody->notes[player.currentNoteIndex].freq));
+    } else {
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
+    }
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+}
+
+static void onPlayerTimer(void *arg)
 {
-    switch (waveform) {
-    case WAVE_SINE:
-        return 0.5f - 0.5f * cosf(6.2831853f * phase);
-    case WAVE_TRIANGLE:
-        return 1.0f - fabsf(2.0f * phase - 1.0f);
-    default:
-        return phase;  // Пила: плавне зростання і різкий спад
+    if (player.isPlaying == false) return;
+
+    player.tickCount++;
+
+    if (player.noteTicks - 1 == player.tickCount) {
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+        return;
+    }
+
+    if (player.noteTicks == player.tickCount) {
+        player.tickCount = 0;
+        player.currentNoteIndex++;
+
+        if (player.currentNoteIndex == player.melody->len) {
+            player.isPlaying = false;
+            ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+            esp_timer_start_once(nextMelodyTimer, (uint64_t)PLAYER_PAUSE_INTERVAL_MS * 1000);
+            return;
+        }
+
+        playNote();
     }
 }
 
-static int read_voltage_mv(void)
+static void play(void)
 {
-    int sum = 0;
-    for (int i = 0; i < ADC_SAMPLES; i++) {
-        int raw;
-        ESP_ERROR_CHECK(adc_oneshot_read(adc, ADC_CHANNEL, &raw));
-        sum += raw;
-    }
+    player.tickCount = 0;
+    player.currentNoteIndex = 0;
+    player.isPlaying = true;
+    playNote();
+}
 
-    int voltage_mv;
-    ESP_ERROR_CHECK(adc_cali_raw_to_voltage(
-        calibration, sum / ADC_SAMPLES, &voltage_mv));
-    return voltage_mv;
+static void playNext(void) {
+    player.melody = playlist[player.songIndex];
+    play();
+    player.songIndex = (player.songIndex + 1) % MELODY_COUNT;
+}
+
+static void onNextMelody(void *arg) {
+    playNext();
 }
 
 void app_main(void)
 {
-    init_pwm();
-    init_adc();
-    setvbuf(stdout, NULL, _IONBF, 0);
+    gpio_config_t conf = {
+        .intr_type = GPIO_INTR_DISABLE,
+        .mode = GPIO_MODE_OUTPUT,
+        .pin_bit_mask = ((1ULL << LED_PIN)),
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .pull_up_en = GPIO_PULLUP_DISABLE
+    };
+    gpio_config(&conf);
 
-    int waveform = WAVE_SAW;
-    int sample = 0;
-    TickType_t last_wakeup = xTaskGetTickCount();
+    ledc_timer_config_t timer_config = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_10_BIT,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = NOTE_C4,
+        .clk_cfg = LEDC_AUTO_CLK
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&timer_config));
 
-    while (1) {
-        float phase = (float)(sample % SAMPLES_PER_PERIOD) / SAMPLES_PER_PERIOD;
-        float value = wave_value(waveform, phase);
+    ledc_channel_config_t channel_config = {
+        .gpio_num = 18,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 0,
+        .hpoint = 0
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&channel_config));
 
-        // Заповнення 20..80%: напруга після RC приблизно 0.66..2.64 В.
-        uint32_t duty = (uint32_t)((0.2f + 0.6f * value) * PWM_DUTY_STEPS);
-        ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty));
-        ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0));
+    const esp_timer_create_args_t nextMelodyTimerArgs = {
+        .callback = &onNextMelody,
+        .name = "nextMelody",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&nextMelodyTimerArgs, &nextMelodyTimer));
 
-        // Даємо RC-ланці реагувати, потім вимірюємо напругу.
-        vTaskDelayUntil(&last_wakeup, pdMS_TO_TICKS(SAMPLE_PERIOD_MS));
-        printf("voltage:%.3f\n", read_voltage_mv() / 1000.0);
+    const esp_timer_create_args_t playerTimerArgs = {
+        .callback = &onPlayerTimer,
+        .name = "player",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&playerTimerArgs, &playerTimer));
 
-        if (++sample >= SAMPLES_PER_PERIOD * PERIODS_PER_WAVE) {
-            sample = 0;
-            waveform = (waveform + 1) % WAVE_COUNT;
-        }
-    }
+    play();
+    ESP_ERROR_CHECK(esp_timer_start_periodic(playerTimer, (uint64_t)PLAYER_INTERVAL_MS * 1000));
+
+    const esp_timer_create_args_t ledTimerArgs = {
+        .callback = &blinkTimerHandler,
+        .name = "blink",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&ledTimerArgs, &blinkTimer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(blinkTimer, (uint64_t)BLINK_PERIOD_MS * 1000));
 }
